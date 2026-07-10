@@ -1,0 +1,56 @@
+api_keys:
+  chaos: ""
+  github: ""
+  shodan: ""
+  securitytrails: ""
+  censys_id: ""
+  censys_secret: ""
+  virustotal: ""
+  urlscan: ""
+  otx: ""
+  netlas: ""
+  c99: ""
+  fofa_email: ""
+  fofa_key: ""
+  zoomeye: ""
+
+burp:
+  enabled: false
+  proxy: "http://127.0.0.1:8080"
+  api_url: "http://127.0.0.1:1337"
+  api_key: ""
+  auto_scan: false
+  send_interesting: true
+
+notifications:
+  telegram_bot_token: ""
+  telegram_chat_id: ""
+  discord_webhook: ""
+  slack_webhook: ""
+
+performance:
+  httpx_threads: 200
+  nuclei_rate: 150
+  ffuf_threads: 200
+  naabu_rate: 2000
+  gau_threads: 200
+  katana_depth: 5
+  katana_concurrency: 50
+
+wordlists:
+  dns_bruteforce: "../recon-main/data/wordlists/dns/subdomains-top1million-110000.txt"
+  dns_best: "../recon-main/data/wordlists/dns/best-dns-wordlist.txt"
+  dns_jhaddix: "../recon-main/data/wordlists/dns/dns-Jhaddix.txt"
+  web_raft_large_dirs: "../recon-main/data/wordlists/web/raft-large-directories.txt"
+  web_raft_large_files: "../recon-main/data/wordlists/web/raft-large-files.txt"
+  web_common: "../recon-main/data/wordlists/web/common.txt"
+  web_params: "../recon-main/data/wordlists/web/burp-parameter-names.txt"
+  bypass_403_headers: "../recon-main/data/wordlists/web/403-bypass-headers.txt"
+  resolvers: "../recon-main/data/resolvers/resolvers.txt"
+  github_dorks: "../recon-main/data/dorks/github_dorks.txt"
+
+scope:
+  strict: false
+
+output:
+  base_dir: "./output"
