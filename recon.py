@@ -5,6 +5,7 @@ import argparse
 import concurrent.futures
 import hashlib
 import html
+import ipaddress
 import json
 import os
 import re
@@ -146,8 +147,8 @@ class Logger:
 
     def __init__(self) -> None:
         self.log_file: Path | None = None
-        # Lock ensures log messages from different threads don't overlap
-        self._lock = threading.Lock()
+        # RLock also allows the signal handler (main thread) to log while a log call is in progress
+        self._lock = threading.RLock()
 
     def set_log_file(self, path: Path) -> None:
         # Initialize the target file for logging
@@ -182,15 +183,33 @@ class Logger:
 LOGGER = Logger() # Global logger instance
 
 
+SHUTDOWN_EVENT = threading.Event()
+
+
 class ProcessRegistry:
     # Keeps track of all running subprocesses (nmap, nuclei, etc.) for cleanup
     def __init__(self) -> None:
         self._lock = threading.Lock()
         self._processes: set[subprocess.Popen[str]] = set()
+        self._shutting_down = False
+
+    @property
+    def is_shutting_down(self) -> bool:
+        with self._lock:
+            return self._shutting_down
+
+    def _prune_locked(self) -> None:
+        self._processes = {proc for proc in self._processes if proc.poll() is None}
 
     def add(self, process: subprocess.Popen[str]) -> None:
-        # Register a new process
+        # Register a new process; refuse late spawns once shutdown has started
         with self._lock:
+            if self._shutting_down:
+                try:
+                    process.terminate()
+                except OSError:
+                    pass
+                raise RuntimeError("Shutdown in progress; refusing to start new processes")
             self._processes.add(process)
 
     def discard(self, process: subprocess.Popen[str]) -> None:
@@ -201,6 +220,7 @@ class ProcessRegistry:
     def terminate_all(self) -> None:
         # Soft-stop all registered processes
         with self._lock:
+            self._prune_locked()
             for proc in list(self._processes):
                 if proc.poll() is None:
                     try:
@@ -211,6 +231,7 @@ class ProcessRegistry:
     def kill_all(self) -> None:
         # Force-stop all registered processes (SIGKILL)
         with self._lock:
+            self._prune_locked()
             for proc in list(self._processes):
                 if proc.poll() is None:
                     try:
@@ -218,10 +239,36 @@ class ProcessRegistry:
                     except OSError:
                         pass
 
+    def reap_all(self, timeout: float = 2.0) -> None:
+        # Wait for stopped children so no zombies remain
+        with self._lock:
+            procs = list(self._processes)
+        deadline = time.monotonic() + max(0.0, timeout)
+        for proc in procs:
+            try:
+                proc.wait(timeout=max(0.0, deadline - time.monotonic()))
+            except (subprocess.TimeoutExpired, OSError):
+                pass
+        with self._lock:
+            self._prune_locked()
+
     def has_running(self) -> bool:
         # Check if any registered processes are still active
         with self._lock:
-            return any(proc.poll() is None for proc in self._processes)
+            self._prune_locked()
+            return bool(self._processes)
+
+    def begin_shutdown(self) -> None:
+        with self._lock:
+            self._shutting_down = True
+        SHUTDOWN_EVENT.set()
+        self.terminate_all()
+
+    def reset(self) -> None:
+        with self._lock:
+            self._shutting_down = False
+            self._processes.clear()
+        SHUTDOWN_EVENT.clear()
 
 
 PROCESSES = ProcessRegistry() # Global process registry instance
@@ -331,7 +378,7 @@ class Runtime:
             return default
 
     def api_key(self, name: str) -> str:
-        return self.config.get("api_keys", name, default="") or ""
+        return str(self.config.get("api_keys", name, default="") or "")
 
     def wordlist(self, name: str) -> Path:
         value = self.config.path("wordlists", name, default="")
@@ -360,8 +407,15 @@ def load_config(config_path: str, script_dir: Path) -> Config:
     if not path.exists():
         LOGGER.error(f"Config file not found: {path}")
         raise SystemExit(1)
-    with path.open("r", encoding="utf-8") as handle:
-        data = yaml.safe_load(handle) or {}
+    try:
+        with path.open("r", encoding="utf-8") as handle:
+            data = yaml.safe_load(handle) or {}
+    except (OSError, yaml.YAMLError) as exc:
+        LOGGER.error(f"Could not read config file {path}: {exc}")
+        raise SystemExit(1)
+    if not isinstance(data, dict):
+        LOGGER.error(f"Config file must contain a YAML mapping: {path}")
+        raise SystemExit(1)
     return Config(raw=data, script_dir=script_dir)
 
 
@@ -376,7 +430,7 @@ def notify(runtime: Runtime, message: str) -> None:
     if telegram_token and telegram_chat:
         http_post(
             f"https://api.telegram.org/bot{telegram_token}/sendMessage",
-            {"chat_id": telegram_chat, "text": payload, "parse_mode": "HTML"},
+            {"chat_id": telegram_chat, "text": html.escape(payload), "parse_mode": "HTML"},
             json_mode=False,
         )
     if discord_webhook:
@@ -429,10 +483,19 @@ def tracked_popen(
     stderr=None,
     text: bool = True,
 ) -> subprocess.Popen[str]:
+    if PROCESSES.is_shutting_down:
+        raise RuntimeError("Shutdown in progress; refusing to start new processes")
     proc = subprocess.Popen(args, cwd=str(cwd) if cwd else None, stdin=stdin, stdout=stdout, stderr=stderr, text=text)
     PROCESSES.add(proc)
     return proc
 
+
+
+def temp_file_path(prefix: str, suffix: str = ".txt") -> Path:
+    """Create an exclusive temporary file and return its path (closing the descriptor)."""
+    fd, path = tempfile.mkstemp(prefix=prefix, suffix=suffix)
+    os.close(fd)
+    return Path(path)
 
 
 def run_capture(
@@ -454,7 +517,27 @@ def run_capture(
         return proc.returncode, output or ""
     except subprocess.TimeoutExpired:
         proc.kill()
+        proc.communicate()
         return 124, ""
+    finally:
+        PROCESSES.discard(proc)
+
+
+def _run_tracked_to_completion(
+    args: Sequence[str],
+    *,
+    cwd: Path | None,
+    timeout: int | None,
+    stdout,
+) -> int:
+    proc = tracked_popen(args, cwd=cwd, stdout=stdout, stderr=subprocess.DEVNULL)
+    try:
+        proc.wait(timeout=timeout)
+        return proc.returncode
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        proc.wait()
+        return 124
     finally:
         PROCESSES.discard(proc)
 
@@ -466,19 +549,15 @@ def run_to_file(
     cwd: Path | None = None,
     timeout: int | None = None,
     append: bool = False,
+    redirect_stdout: bool = True,
 ) -> int:
+    """Run a tool, capturing stdout to output_file unless the tool writes the file itself."""
     output_file.parent.mkdir(parents=True, exist_ok=True)
+    if not redirect_stdout:
+        return _run_tracked_to_completion(args, cwd=cwd, timeout=timeout, stdout=subprocess.DEVNULL)
     mode = "a" if append else "w"
     with output_file.open(mode, encoding="utf-8") as handle:
-        proc = tracked_popen(args, cwd=cwd, stdout=handle, stderr=subprocess.DEVNULL)
-        try:
-            proc.wait(timeout=timeout)
-            return proc.returncode
-        except subprocess.TimeoutExpired:
-            proc.kill()
-            return 124
-        finally:
-            PROCESSES.discard(proc)
+        return _run_tracked_to_completion(args, cwd=cwd, timeout=timeout, stdout=handle)
 
 
 def run_pipe_to_file(
@@ -501,6 +580,8 @@ def run_pipe_to_file(
         except subprocess.TimeoutExpired:
             p1.kill()
             p2.kill()
+            p1.wait()
+            p2.wait()
             return 124
         finally:
             PROCESSES.discard(p1)
@@ -526,13 +607,18 @@ def load_state(runtime: Runtime) -> dict:
     if not path.exists():
         return {}
     try:
-        return json.loads(path.read_text(encoding="utf-8"))
-    except json.JSONDecodeError:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (json.JSONDecodeError, OSError):
         return {}
+    return data if isinstance(data, dict) else {}
 
 
 def save_state(runtime: Runtime, state: dict) -> None:
-    write_text(path_for(runtime, "meta/state.json"), json.dumps(state, indent=2))
+    path = path_for(runtime, "meta/state.json")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temp = path.with_name(path.name + ".tmp")
+    write_text(temp, json.dumps(state, indent=2) + "\n")
+    os.replace(temp, path)
 
 
 def state_init(runtime: Runtime) -> None:
@@ -544,25 +630,50 @@ def state_init(runtime: Runtime) -> None:
 
 def state_mark(runtime: Runtime, phase: str, status: str, error: str | None = None) -> None:
     state = load_state(runtime)
-    state[phase] = {"status": status, "ts": now_iso()}
+    entry: dict = {"status": status, "ts": now_iso()}
+    if status == "done":
+        relative = PHASE_PRIMARY_OUTPUTS.get(phase)
+        if relative:
+            entry["primary_output"] = relative
+            entry["primary_output_exists"] = path_for(runtime, relative).exists()
     if error:
-        state[phase]["error"] = error
+        entry["error"] = error
+    state[phase] = entry
     save_state(runtime, state)
 
 
 def state_get_status(runtime: Runtime, phase: str) -> str:
-    return load_state(runtime).get(phase, {}).get("status", "pending")
+    entry = load_state(runtime).get(phase)
+    return entry.get("status", "pending") if isinstance(entry, dict) else "pending"
+
+
+def state_output_intact(runtime: Runtime, phase: str, entry: dict) -> bool:
+    """Distinguish a clean zero-finding phase from failed/incomplete/corrupted output."""
+    relative = PHASE_PRIMARY_OUTPUTS.get(phase)
+    if not relative:
+        return True
+    path = path_for(runtime, relative)
+    if not path.exists():
+        # A completed phase may legitimately have no primary output (no tool/wordlist or no findings).
+        # Only trust that if completion was recorded while the file was absent.
+        return entry.get("primary_output_exists") is False
+    if not path.is_file():
+        return False
+    if relative.endswith(".json"):
+        try:
+            json.loads(path.read_text(encoding="utf-8", errors="ignore"))
+        except (json.JSONDecodeError, OSError):
+            return False
+    return True
 
 
 def state_should_skip(runtime: Runtime, phase: str) -> bool:
     if runtime.force:
         return False
-    if state_get_status(runtime, phase) != "done":
+    entry = load_state(runtime).get(phase)
+    if not isinstance(entry, dict) or entry.get("status") != "done":
         return False
-    relative = PHASE_PRIMARY_OUTPUTS.get(phase)
-    if not relative:
-        return False
-    return file_nonempty(path_for(runtime, relative))
+    return state_output_intact(runtime, phase, entry)
 
 
 def state_print_summary(runtime: Runtime) -> None:
@@ -838,7 +949,7 @@ def run_phase(runtime: Runtime, phase_name: str, phase_func: Callable[[Runtime],
         return True
     if runtime.only_phase and runtime.only_phase != phase_name:
         return True
-    if state_should_skip(runtime, phase_name) and not runtime.force:
+    if state_should_skip(runtime, phase_name):
         LOGGER.info(f"Skipping phase {phase_name} (already completed)")
         return True
 
@@ -858,9 +969,12 @@ def run_phase(runtime: Runtime, phase_name: str, phase_func: Callable[[Runtime],
                 return True
         except Exception as exc:
             LOGGER.warn(f"Phase {phase_name} error: {exc}")
-        if attempt < 3:
+        if attempt < 3 and not runtime.shutdown_in_progress:
             LOGGER.warn(f"Phase {phase_name} attempt {attempt} failed. Retrying...")
-            time.sleep(10)
+            if SHUTDOWN_EVENT.wait(10):
+                break
+    if runtime.shutdown_in_progress:
+        return False
     state_mark(runtime, phase_name, "failed", "Failed after 3 attempts")
     runtime.current_phase = ""
     LOGGER.error(f"Phase {phase_name} failed after 3 attempts. Skipping.")
@@ -902,15 +1016,15 @@ def subdomains_phase(runtime: Runtime) -> bool:
         if require_tool("assetfinder"):
             tasks.append(("assetfinder", lambda: run_to_file(["assetfinder", "--subs-only", domain], passive / f"assetfinder_{sanitize_target(domain)}.txt")))
         if require_tool("amass"):
-            tasks.append(("amass", lambda: run_to_file(["amass", "enum", "-passive", "-d", domain, "-o", str(passive / f"amass_{sanitize_target(domain)}.txt")], passive / f"amass_{sanitize_target(domain)}.txt", timeout=600)))
+            tasks.append(("amass", lambda: run_to_file(["amass", "enum", "-passive", "-d", domain, "-o", str(passive / f"amass_{sanitize_target(domain)}.txt")], passive / f"amass_{sanitize_target(domain)}.txt", timeout=600, redirect_stdout=False)))
         if require_tool("findomain"):
-            tasks.append(("findomain", lambda: run_to_file(["findomain", "-t", domain, "-u", str(passive / f"findomain_{sanitize_target(domain)}.txt")], passive / f"findomain_{sanitize_target(domain)}.txt")))
+            tasks.append(("findomain", lambda: run_to_file(["findomain", "-t", domain, "-u", str(passive / f"findomain_{sanitize_target(domain)}.txt")], passive / f"findomain_{sanitize_target(domain)}.txt", redirect_stdout=False)))
         chaos_key = runtime.api_key("chaos")
         if chaos_key and require_tool("chaos"):
-            tasks.append(("chaos", lambda: run_to_file(["chaos", "-d", domain, "-o", str(passive / f"chaos_{sanitize_target(domain)}.txt"), "-key", chaos_key], passive / f"chaos_{sanitize_target(domain)}.txt")))
+            tasks.append(("chaos", lambda: run_to_file(["chaos", "-d", domain, "-o", str(passive / f"chaos_{sanitize_target(domain)}.txt"), "-key", chaos_key], passive / f"chaos_{sanitize_target(domain)}.txt", redirect_stdout=False)))
         github_token = runtime.api_key("github")
         if github_token and require_tool("github-subdomains"):
-            tasks.append(("github-subdomains", lambda: run_to_file(["github-subdomains", "-d", domain, "-t", github_token, "-o", str(passive / f"github_{sanitize_target(domain)}.txt")], passive / f"github_{sanitize_target(domain)}.txt")))
+            tasks.append(("github-subdomains", lambda: run_to_file(["github-subdomains", "-d", domain, "-t", github_token, "-o", str(passive / f"github_{sanitize_target(domain)}.txt")], passive / f"github_{sanitize_target(domain)}.txt", redirect_stdout=False)))
 
         run_jobs_concurrently(tasks, max_workers=6, phase_label=f"subdomains:{domain}")
 
@@ -1050,6 +1164,7 @@ def subdomains_phase(runtime: Runtime) -> bool:
                     ["puredns", "bruteforce", str(wordlist), domain, "-r", str(resolvers), "-w", str(active / f"puredns_{sanitize_target(domain)}.txt")],
                     active / f"puredns_{sanitize_target(domain)}.txt",
                     timeout=600,
+                    redirect_stdout=False,
                 )
             else:
                 LOGGER.warn("Skipping puredns: wordlist or resolvers missing")
@@ -1060,6 +1175,7 @@ def subdomains_phase(runtime: Runtime) -> bool:
                 run_to_file(
                     ["dnsx", "-silent", "-d", domain, "-w", str(wordlist), "-o", str(active / f"dnsx_brute_{sanitize_target(domain)}.txt")],
                     active / f"dnsx_brute_{sanitize_target(domain)}.txt",
+                    redirect_stdout=False,
                 )
             else:
                 LOGGER.warn("Skipping dnsx bruteforce: wordlist missing")
@@ -1086,6 +1202,7 @@ def subdomains_phase(runtime: Runtime) -> bool:
                         "json",
                     ],
                     json_file,
+                    redirect_stdout=False,
                 )
                 if json_file.exists():
                     try:
@@ -1107,6 +1224,36 @@ def subdomains_phase(runtime: Runtime) -> bool:
     return True
 
 
+def extract_ip_addresses(text: str) -> list[str]:
+    """Extract distinct IP addresses from dnsx output (e.g. 'host [1.2.3.4]' or '-resp-only')."""
+    ips: list[str] = []
+    seen: set[str] = set()
+    for line in text.splitlines():
+        for token in re.split(r"[\s,]+", line):
+            candidate = token.strip("[]()\"',")
+            try:
+                address = ipaddress.ip_address(candidate)
+            except ValueError:
+                continue
+            value = str(address)
+            if value not in seen:
+                seen.add(value)
+                ips.append(value)
+    return ips
+
+
+def is_ptr_input(value: str) -> bool:
+    """Check whether a line is valid input for 'dnsx -ptr' (CIDR, IP, or ASN)."""
+    candidate = value.strip()
+    if re.fullmatch(r"AS\d+", candidate, re.I):
+        return True
+    try:
+        ipaddress.ip_network(candidate, strict=False)
+        return True
+    except ValueError:
+        return False
+
+
 def dns_phase(runtime: Runtime) -> bool:
     inp = path_for(runtime, "01_subdomains/all_subdomains.txt")
     out = path_for(runtime, "02_dns")
@@ -1114,36 +1261,37 @@ def dns_phase(runtime: Runtime) -> bool:
         LOGGER.warn("No subdomains found. Skipping DNS resolution.")
         return True
     if require_tool("dnsx"):
-        run_to_file(["dnsx", "-l", str(inp), "-o", str(out / "resolved.txt"), "-silent", "-retry", "3", "-threads", "200"], out / "resolved.txt")
+        # -a -resp produces "host [ip]" lines so reverse-DNS tools receive real IP addresses.
+        run_to_file(["dnsx", "-l", str(inp), "-o", str(out / "resolved.txt"), "-silent", "-a", "-resp", "-retry", "3", "-threads", "200"], out / "resolved.txt", redirect_stdout=False)
         check_output(out / "resolved.txt", "dnsx")
     if require_tool("asnmap"):
         run_to_file(["asnmap", "-d", runtime.target, "-silent"], out / "asn_mapping.txt")
         if file_nonempty(out / "asn_mapping.txt") and require_tool("dnsx"):
-            lines = [line.strip() for line in read_text(out / "asn_mapping.txt").splitlines() if line.strip()]
-            ptr_path = out / "ptr_records.txt"
-            ptr_path.parent.mkdir(parents=True, exist_ok=True)
+            lines = [line.strip() for line in read_text(out / "asn_mapping.txt").splitlines() if is_ptr_input(line)]
+            if lines:
+                ptr_path = out / "ptr_records.txt"
+                ptr_path.parent.mkdir(parents=True, exist_ok=True)
 
-            lock = threading.Lock()
+                lock = threading.Lock()
 
-            def ptr_job(cidr: str) -> None:
-                code, output = run_capture(["dnsx", "-silent", "-resp-only", "-ptr"], input_text=f"{cidr}\n", timeout=30)
-                if code == 0 and output:
-                    with lock:
-                        append_text(ptr_path, output)
+                def ptr_job(cidr: str) -> None:
+                    code, output = run_capture(["dnsx", "-silent", "-resp-only", "-ptr"], input_text=f"{cidr}\n", timeout=30)
+                    if code == 0 and output:
+                        with lock:
+                            append_text(ptr_path, output)
 
-            write_text(ptr_path, "")
-            parallel_map(ptr_job, lines, max_workers=min(10, len(lines) or 1))
-            unique_file(out / "ptr_records.txt")
-    if require_tool("hakrevdns") and file_nonempty(out / "resolved.txt"):
-        ips = []
-        for line in read_text(out / "resolved.txt").splitlines():
-            parts = line.split()
-            if parts:
-                ips.append(parts[0])
-        code, output = run_capture(["hakrevdns", "-d", runtime.target, "-t", "200"], input_text="\n".join(ips) + "\n", timeout=120)
-        if output:
-            append_text(out / "ptr_records.txt", output)
-            unique_file(out / "ptr_records.txt")
+                write_text(ptr_path, "")
+                parallel_map(ptr_job, lines, max_workers=min(10, len(lines) or 1))
+                unique_file(ptr_path)
+    if require_tool("hakrevdns"):
+        # hakrevdns accepts IP addresses (or CIDRs), not hostnames.
+        ips = extract_ip_addresses(read_text(out / "resolved.txt"))
+        if ips:
+            # -d is a boolean flag meaning "output only domains", not a target domain.
+            code, output = run_capture(["hakrevdns", "-d", "-t", "200"], input_text="\n".join(ips) + "\n", timeout=120)
+            if output:
+                append_text(out / "ptr_records.txt", output)
+                unique_file(out / "ptr_records.txt")
     LOGGER.success("DNS resolution phase complete")
     return True
 
@@ -1175,7 +1323,7 @@ def probe_phase(runtime: Runtime) -> bool:
     ]
     if runtime.burp_enabled:
         cmd.extend(["-http-proxy", runtime.burp_proxy])
-    run_to_file(cmd, out / "live_detailed.txt")
+    run_to_file(cmd, out / "live_detailed.txt", redirect_stdout=False)
     detailed = read_text(out / "live_detailed.txt")
     live = sorted({match.group(0) for match in URL_REGEX.finditer(detailed)})
     write_text(out / "live.txt", ("\n".join(live) + "\n") if live else "")
@@ -1195,13 +1343,14 @@ def ports_phase(runtime: Runtime) -> bool:
         run_to_file(
             ["naabu", "-l", str(inp), "-p", "-", "-rate", str(runtime.perf("naabu_rate", 2000)), "-o", str(out / "naabu_ports.txt"), "-silent"],
             out / "naabu_ports.txt",
+            redirect_stdout=False,
         )
         check_output(out / "naabu_ports.txt", "naabu")
     if require_tool("nmap") and file_nonempty(out / "naabu_ports.txt"):
-        tmp = Path(tempfile.mkstemp(prefix="recon_ips_", suffix=".txt")[1])
+        tmp = temp_file_path("recon_ips_")
         try:
             tmp.write_text("\n".join(sorted({line.split(":")[0] for line in read_text(out / "naabu_ports.txt").splitlines() if ":" in line})) + "\n", encoding="utf-8")
-            run_to_file(["nmap", "-iL", str(tmp), "-T4", "-Pn", "-sV", "-o", str(out / "nmap_services.txt")], out / "nmap_services.txt", timeout=1800)
+            run_to_file(["nmap", "-iL", str(tmp), "-T4", "-Pn", "-sV", "-oN", str(out / "nmap_services.txt")], out / "nmap_services.txt", timeout=1800, redirect_stdout=False)
         finally:
             tmp.unlink(missing_ok=True)
     LOGGER.success("Port scanning phase complete")
@@ -1237,6 +1386,7 @@ def urls_phase(runtime: Runtime) -> bool:
                     ["waymore", "-i", str(inp), "-mode", "U", "-l", "1000", "-from", "2020", "-oU", str(raw / "waymore.txt")],
                     raw / "waymore.txt",
                     timeout=900,
+                    redirect_stdout=False,
                 ),
             )
         )
@@ -1375,6 +1525,7 @@ def content_phase(runtime: Runtime) -> bool:
                     ["ffuf", "-u", f"{url.rstrip('/')}/FUZZ", "-w", str(common_wordlist), "-t", str(runtime.perf("ffuf_threads", 200)), "-mc", "200,201,301,302,307,308,401,403", "-ac", *proxy_args, "-o", str(json_path), "-of", "json", "-s"],
                     json_path,
                     timeout=1800,
+                    redirect_stdout=False,
                 )
 
             with concurrent.futures.ThreadPoolExecutor(max_workers=min(20, len(urls) or 1)) as pool:
@@ -1540,19 +1691,26 @@ def params_phase(runtime: Runtime) -> bool:
     ensure_phase_files(runtime, ["08_params/all_params.txt"])
     php_urls = path_for(runtime, "05_urls/categorized/php_urls.txt")
     if require_tool("arjun") and file_nonempty(php_urls):
-        run_to_file(["arjun", "-i", str(php_urls), "--threads", "50", "-o", str(out / "arjun.json")], out / "arjun.json", timeout=1800)
+        run_to_file(["arjun", "-i", str(php_urls), "--threads", "50", "-o", str(out / "arjun.json")], out / "arjun.json", timeout=1800, redirect_stdout=False)
         try:
             data = json.loads(read_text(out / "arjun.json") or "[]")
+            if isinstance(data, dict):
+                rows = [
+                    {"url": url, "params": info.get("params") or [] if isinstance(info, dict) else []}
+                    for url, info in data.items()
+                ]
+            else:
+                rows = [row for row in data if isinstance(row, dict)]
             generated = []
-            for row in data:
+            for row in rows:
                 params = row.get("params") or []
-                if params:
+                if params and row.get("url"):
                     generated.append(row["url"] + "?" + "&".join(f"{param}=FUZZ" for param in params))
             append_text(out / "all_params.txt", ("\n".join(generated) + "\n") if generated else "")
-        except json.JSONDecodeError:
+        except (json.JSONDecodeError, TypeError, AttributeError):
             pass
     if require_tool("paramspider"):
-        run_to_file(["paramspider", "-d", runtime.target, "--output", str(out / "paramspider.txt")], out / "paramspider.txt", timeout=1800)
+        run_to_file(["paramspider", "-d", runtime.target, "--output", str(out / "paramspider.txt")], out / "paramspider.txt", timeout=1800, redirect_stdout=False)
         append_text(out / "all_params.txt", read_text(out / "paramspider.txt"))
     if require_tool("ffuf") and runtime.wordlist("web_params").exists() and file_nonempty(path_for(runtime, "03_live_hosts/live.txt")):
         for url in read_text(path_for(runtime, "03_live_hosts/live.txt")).splitlines()[:20]:
@@ -1609,6 +1767,7 @@ def vulns_phase(runtime: Runtime) -> bool:
             ],
             out / "nuclei_all.txt",
             timeout=3600,
+            redirect_stdout=False,
         )
         rows = parse_json_lines(out / "nuclei_all.json")
         for severity in ["critical", "high", "medium", "low", "info"]:
@@ -1620,17 +1779,19 @@ def vulns_phase(runtime: Runtime) -> bool:
             notify(runtime, f"{count_lines(out / 'nuclei_critical.txt')} CRITICAL nuclei findings on {runtime.target}")
     if require_tool("nuclei") and file_nonempty(path_for(runtime, "01_subdomains/all_subdomains.txt")):
         templates = Path.home() / "nuclei-templates/http/takeovers"
-        run_to_file(["nuclei", "-l", str(path_for(runtime, "01_subdomains/all_subdomains.txt")), "-t", str(templates), "-o", str(out / "takeovers_nuclei.txt"), "-silent"], out / "takeovers_nuclei.txt", timeout=1800)
+        run_to_file(["nuclei", "-l", str(path_for(runtime, "01_subdomains/all_subdomains.txt")), "-t", str(templates), "-o", str(out / "takeovers_nuclei.txt"), "-silent"], out / "takeovers_nuclei.txt", timeout=1800, redirect_stdout=False)
     if require_tool("subjack") and file_nonempty(path_for(runtime, "01_subdomains/all_subdomains.txt")):
-        run_to_file(["subjack", "-w", str(path_for(runtime, "01_subdomains/all_subdomains.txt")), "-t", "100", "-timeout", "30", "-o", str(out / "takeovers_subjack.txt"), "-ssl"], out / "takeovers_subjack.txt", timeout=1800)
+        run_to_file(["subjack", "-w", str(path_for(runtime, "01_subdomains/all_subdomains.txt")), "-t", "100", "-timeout", "30", "-o", str(out / "takeovers_subjack.txt"), "-ssl"], out / "takeovers_subjack.txt", timeout=1800, redirect_stdout=False)
     if require_tool("dalfox") and file_nonempty(path_for(runtime, "05_urls/categorized/param_urls.txt")):
         proc = run_background(["dalfox", "pipe", "--skip-bav", "--no-spinner", "-o", str(out / "dalfox_xss.txt")], stdin_pipe=True)
         try:
             if proc.stdin:
                 proc.stdin.write(read_text(path_for(runtime, "05_urls/categorized/param_urls.txt")))
-                proc.stdin.close()
         except Exception:
             pass
+        finally:
+            if proc.stdin:
+                proc.stdin.close()
         background.append(proc)
     sqlmap_py = Path.home() / "tools/sqlmap/sqlmap.py"
     if sqlmap_py.exists() and file_nonempty(path_for(runtime, "05_urls/categorized/php_urls.txt")):
@@ -1652,13 +1813,16 @@ def vulns_phase(runtime: Runtime) -> bool:
                     ]
                 )
             )
-    for proc in background:
-        try:
-            proc.wait(timeout=3600)
-        except subprocess.TimeoutExpired:
-            proc.kill()
-        finally:
-            PROCESSES.discard(proc)
+    if background:
+        deadline = time.time() + 3600
+        for proc in background:
+            try:
+                proc.wait(timeout=max(0, deadline - time.time()))
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait()
+            finally:
+                PROCESSES.discard(proc)
     ensure_phase_files(
         runtime,
         [
@@ -1677,6 +1841,72 @@ def vulns_phase(runtime: Runtime) -> bool:
     return True
 
 
+_S3_ERROR_CODE_RE = re.compile(r"<Code>\s*([^<\s]+)\s*</Code>", re.I)
+
+
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+def s3_response_signature(headers, body: str) -> bool:
+    lowered = {str(k).lower(): str(v).lower() for k, v in headers.items()}
+    if lowered.get("server") == "amazonaws3":
+        return True
+    if any(key in lowered for key in ("x-amz-request-id", "x-amz-id-2", "x-amz-bucket-region")):
+        return True
+    return "<RequestId>" in body and "<HostId>" in body
+
+
+def classify_s3_bucket(bucket: str, *, opener: urllib.request.OpenerDirector | None = None) -> str | None:
+    """Classify an S3 bucket from status code, S3 headers and XML error codes.
+
+    Returns 'public', 'exists_private', 'region_redirect', 'nonexistent', or None.
+    A bare HTTP 403/301 is never treated as proof that a bucket exists.
+    """
+    request = urllib.request.Request(f"https://{bucket}.s3.amazonaws.com/", method="GET")
+    active_opener = opener or urllib.request.build_opener(_NoRedirectHandler())
+    try:
+        response = active_opener.open(request, timeout=10)
+    except urllib.error.HTTPError as exc:
+        response = exc
+    except (urllib.error.URLError, OSError, TimeoutError):
+        return None
+    try:
+        try:
+            code = response.getcode()
+        except AttributeError:
+            code = getattr(response, "code", None)
+        headers = response.headers or {}
+        reader = getattr(response, "read", None)
+        raw = reader(8192) if reader else b""
+        body = raw.decode("utf-8", errors="ignore") if isinstance(raw, bytes) else str(raw)
+    except (OSError, ValueError, AttributeError):
+        return None
+    finally:
+        try:
+            response.close()
+        except Exception:
+            pass
+
+    if not s3_response_signature(headers, body):
+        return None
+    match = _S3_ERROR_CODE_RE.search(body)
+    error_code = match.group(1) if match else ""
+    if code == 200:
+        return "public"
+    if code == 403 and error_code == "AccessDenied":
+        return "exists_private"
+    if code in {301, 307} and (
+        error_code == "PermanentRedirect"
+        or any(str(k).lower() == "x-amz-bucket-region" for k in headers)
+    ):
+        return "region_redirect"
+    if code == 404 and error_code in {"NoSuchBucket", ""}:
+        return "nonexistent"
+    return None
+
+
 def cloud_phase(runtime: Runtime) -> bool:
     out = path_for(runtime, "10_cloud")
     target_clean = runtime.target.replace(".", "-")
@@ -1691,25 +1921,35 @@ def cloud_phase(runtime: Runtime) -> bool:
         f"static-{target_clean}",
     ]
     write_text(out / "buckets.txt", "\n".join(buckets) + "\n")
-    accessible = []
+    accessible: list[str] = []
+    bucket_status: list[str] = []
     lock = threading.Lock()
+    status_labels = {
+        "public": "PUBLIC",
+        "exists_private": "EXISTS_PRIVATE",
+        "region_redirect": "REGION_REDIRECT",
+    }
 
     def probe_bucket(bucket: str) -> None:
-        try:
-            request = urllib.request.Request(f"https://{bucket}.s3.amazonaws.com/", method="GET")
-            with urllib.request.urlopen(request, timeout=10) as response:
-                code = response.getcode()
-        except urllib.error.HTTPError as exc:
-            code = exc.code
-        except Exception:
-            code = None
-        if code in {200, 301, 403}:
-            with lock:
-                accessible.append(f"{bucket}.s3.amazonaws.com -> HTTP {code}")
-            LOGGER.warn(f"Accessible S3 bucket found: {bucket} (HTTP {code})")
+        status = classify_s3_bucket(bucket)
+        if not status or status == "nonexistent":
+            return
+        host = f"{bucket}.s3.amazonaws.com"
+        label = status_labels[status]
+        with lock:
+            if status == "public":
+                accessible.append(f"{host} -> HTTP 200 ({label})")
+            bucket_status.append(f"{host} -> {label}")
+        if status == "public":
+            LOGGER.warn(f"Publicly accessible S3 bucket found: {bucket}")
+        elif status == "exists_private":
+            LOGGER.info(f"S3 bucket exists (public access denied): {bucket}")
+        else:
+            LOGGER.info(f"S3 bucket exists in another region: {bucket}")
 
     parallel_map(probe_bucket, buckets, max_workers=runtime.perf("cloud_probe_workers", 20))
     write_text(out / "accessible_buckets.txt", ("\n".join(accessible) + "\n") if accessible else "")
+    write_text(out / "bucket_status.txt", ("\n".join(bucket_status) + "\n") if bucket_status else "")
     cloud_leaks = path_for(runtime, "05_urls/categorized/cloud_leaks.txt")
     if file_nonempty(cloud_leaks):
         append_text(out / "buckets.txt", read_text(cloud_leaks))
@@ -1779,10 +2019,10 @@ def github_phase(runtime: Runtime) -> bool:
         LOGGER.warn("GitDorker or GitHub dorks file missing. Skipping.")
         ensure_phase_files(runtime, ["14_github/gitdorker_results.txt"])
         return True
-    token_file = Path(tempfile.mkstemp(prefix="github_token_", suffix=".txt")[1])
+    token_file = temp_file_path("github_token_")
     try:
         token_file.write_text(token, encoding="utf-8")
-        run_to_file(["python3", str(gitdorker), "-tf", str(token_file), "-q", runtime.target, "-d", str(dorks), "-o", str(out / "gitdorker_results.txt")], out / "gitdorker_results.txt", timeout=1800)
+        run_to_file(["python3", str(gitdorker), "-tf", str(token_file), "-q", runtime.target, "-d", str(dorks), "-o", str(out / "gitdorker_results.txt")], out / "gitdorker_results.txt", timeout=1800, redirect_stdout=False)
     finally:
         token_file.unlink(missing_ok=True)
     LOGGER.success("GitHub dorking phase complete")
@@ -1963,7 +2203,7 @@ def diff_phase(runtime: Runtime) -> bool:
 
 
 def burp_send_to_scanner(runtime: Runtime, url_file: Path) -> None:
-    if not runtime.burp_api_key or not runtime.burp_auto_scan:
+    if not runtime.burp_api_key:
         return
     for url in read_text(url_file).splitlines():
         http_post(
@@ -2252,18 +2492,20 @@ def install_signal_handlers(runtime: Runtime) -> None:
             if runtime.interrupt_count >= 2:
                 LOGGER.warn("Second interrupt received. Force-stopping remaining processes...")
                 PROCESSES.kill_all()
+                PROCESSES.reap_all(timeout=2)
                 raise SystemExit(130)
             return
         runtime.shutdown_in_progress = True
         LOGGER.warn(f"Received {signal_name}. Stopping gracefully. Press Ctrl+C again to force stop.")
+        PROCESSES.begin_shutdown()
         if runtime.workdir and runtime.current_phase and path_for(runtime, "meta/state.json").exists():
             state_mark(runtime, runtime.current_phase, "failed", f"Interrupted by user ({signal_name})")
-        PROCESSES.terminate_all()
-        deadline = time.time() + 10
-        while PROCESSES.has_running() and time.time() < deadline:
-            time.sleep(1)
+        deadline = time.monotonic() + 10
+        while PROCESSES.has_running() and time.monotonic() < deadline:
+            time.sleep(0.2)
         if PROCESSES.has_running():
             PROCESSES.kill_all()
+        PROCESSES.reap_all(timeout=2)
         LOGGER.warn("Recon interrupted by user. Exiting.")
         raise SystemExit(130)
 
@@ -2272,7 +2514,8 @@ def install_signal_handlers(runtime: Runtime) -> None:
 
 
 def main(argv: Sequence[str] | None = None) -> int:
-    if os.geteuid() == 0 and os.environ.get("ALLOW_ROOT") != "1":
+    geteuid = getattr(os, "geteuid", lambda: -1)
+    if geteuid() == 0 and os.environ.get("ALLOW_ROOT") != "1":
         print("[FATAL] Do not run recon.py as root. Use a regular user account.", file=sys.stderr)
         return 1
     script_dir = Path(__file__).resolve().parent
@@ -2310,4 +2553,4 @@ def main(argv: Sequence[str] | None = None) -> int:
 #     raise SystemExit(main())
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())
